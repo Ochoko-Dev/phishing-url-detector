@@ -31,7 +31,8 @@ DROPPED_FEATURES = ['path_length', 'count_slash']
 # meaningful, but it covers only ~0.08% of the merged dataset (248 of 326,088
 # rows), so the model otherwise never learns to rely on it. Weighting forces
 # it into consideration during training. See Discussion chapter.
-BRAND_PRESENT_SAMPLE_WEIGHT = 100.0
+# Set to 1.0 (no extra weight): after the brand-matching fix, weights from 1 to 100 gave the same results (see experiment report).
+BRAND_PRESENT_SAMPLE_WEIGHT = 1.0
 
 def evaluate(model, name, X_test, y_test, X_kenya, y_kenya):
     preds = model.predict(X_test)
