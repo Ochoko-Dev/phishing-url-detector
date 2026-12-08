@@ -30,22 +30,36 @@ class FeatureExtractor:
     from raw URL strings. No network calls, no external lookups.
     """
 
-    KENYAN_BRANDS = [
-        "equity", "kcb", "coop", "cooperative", "absa", "mpesa",
-        "safaricom", "ncba", "stanbic", "dtb", "familybank"
+    # Distinctive brand names: matched anywhere inside a host label
+    # (after removing hyphens/underscores, so 'co-opbank' -> 'coopbank').
+    SUBSTRING_BRANDS = [
+        "safaricom", "mpesa", "stanbic", "familybank",
+        "coopbank", "cooperativebank", "equitybank", "equitygroup"
     ]
 
-    # Generic TLD/suffix fragments excluded from per-label brand comparison
-    # so short tokens like 'co' or 'com' don't accidentally collide with
-    # short brand names like 'coop'.
+    # Short or generic brand names: matched only as a whole hyphen-separated
+    # word, or at the very start of a label ('kcbgroup'), never inside other
+    # words ('iabsa', 'scoop', 'cooper').
+    TOKEN_BRANDS = ["kcb", "absa", "ncba", "dtb", "equity"]
+
+    KENYAN_BRANDS = SUBSTRING_BRANDS + TOKEN_BRANDS
+
+    # Generic TLD/suffix fragments excluded from per-label brand comparison.
     GENERIC_LABELS = {
         "com", "co", "ke", "org", "net", "info", "xyz", "top", "go",
         "io", "biz", "online", "app"
     }
 
-    # Canonical official domains, used only to flag a brand-name mention
-    # that does NOT match the real institution's domain — the strongest
-    # single impersonation signal available without a network lookup.
+    # Two-part public suffixes, so 'absabank.co.ke' is not counted as
+    # having a subdomain.
+    SECOND_LEVEL_SUFFIXES = {
+        "co.ke", "or.ke", "go.ke", "ac.ke", "ne.ke", "sc.ke", "me.ke",
+        "mobi.ke", "info.ke", "co.uk", "org.uk", "ac.uk", "com.ng",
+        "co.za", "co.tz", "co.ug", "com.au", "co.in"
+    }
+
+    # Canonical official domains. A host is official if it equals one of
+    # these or is a subdomain of one of these.
     OFFICIAL_DOMAINS = {
         "equitygroupholdings.com", "equityonline.equitygroupholdings.com",
         "kcbgroup.com", "co-opbank.co.ke", "i-bank.co-opbank.co.ke",
@@ -65,52 +79,93 @@ class FeatureExtractor:
             entropy -= p * math.log2(p)
         return round(entropy, 4)
 
+    @staticmethod
+    def _parse(url_str):
+        """Return (host, path). Host has no port or user info. Never raises."""
+        lowered = url_str.lower()
+        if lowered.startswith(('http://', 'https://')):
+            candidate = url_str
+        else:
+            candidate = 'http://' + url_str
+        try:
+            parsed = urlparse(candidate)
+            host = (parsed.hostname or '').lower()
+            path = parsed.path
+        except ValueError:
+            rest = candidate.split('://', 1)[1]
+            netloc = re.split(r'[/?#]', rest, maxsplit=1)[0]
+            host = netloc.split('@')[-1].split(':')[0].lower()
+            path = ''
+        return host, path
+
     @classmethod
-    def brand_distance(cls, domain):
-        """Minimum Levenshtein distance between any meaningful (non-generic)
-        dot-separated label of the domain and a known brand name. Comparing
-        per-label, with generic suffixes excluded, catches a brand hidden
-        inside a longer spoofed subdomain without colliding on TLD noise."""
-        domain_clean = domain.lower().split(':')[0]
-        labels = [lbl for lbl in domain_clean.split('.')
-                  if lbl and lbl not in cls.GENERIC_LABELS]
-        if not labels:
-            return 99
-        return min(_lev(lbl, brand) for lbl in labels for brand in cls.KENYAN_BRANDS)
+    def _meaningful_labels(cls, host):
+        return [lbl for lbl in host.lower().split('.')
+                if lbl and lbl not in cls.GENERIC_LABELS]
+
+    @classmethod
+    def _subdomain_count(cls, host, is_ip):
+        if is_ip or not host:
+            return 0
+        parts = host.split('.')
+        suffix_len = 2 if '.'.join(parts[-2:]) in cls.SECOND_LEVEL_SUFFIXES else 1
+        return max(len(parts) - suffix_len - 1, 0)
+
+    @classmethod
+    def is_official_host(cls, host):
+        h = host.lower().split(':')[0]
+        return any(h == d or h.endswith('.' + d) for d in cls.OFFICIAL_DOMAINS)
 
     @classmethod
     def brand_in_domain(cls, domain):
-        """1 if any known brand name appears verbatim anywhere in the
-        domain string, regardless of position."""
-        domain_clean = domain.lower()
-        return 1 if any(brand in domain_clean for brand in cls.KENYAN_BRANDS) else 0
+        """1 if a Kenyan brand appears in the host as a distinctive name or
+        as a whole word / label prefix (not inside unrelated words)."""
+        host = domain.lower().split(':')[0]
+        for label in cls._meaningful_labels(host):
+            joined = label.replace('-', '').replace('_', '')
+            tokens = [t for t in re.split(r'[-_]', label) if t]
+            for brand in cls.SUBSTRING_BRANDS:
+                if brand in joined:
+                    return 1
+            for brand in cls.TOKEN_BRANDS:
+                if brand in tokens or joined.startswith(brand):
+                    return 1
+        return 0
+
+    @classmethod
+    def brand_distance(cls, domain):
+        """0 if a brand is present; otherwise the smallest Levenshtein
+        distance between any label (or hyphen-separated word) and a brand.
+        Small non-zero values indicate typosquatting. 99 if no labels."""
+        host = domain.lower().split(':')[0]
+        labels = cls._meaningful_labels(host)
+        if not labels:
+            return 99
+        if cls.brand_in_domain(host):
+            return 0
+        candidates = set()
+        for label in labels:
+            candidates.add(label)
+            candidates.add(label.replace('-', '').replace('_', ''))
+            candidates.update(t for t in re.split(r'[-_]', label) if t)
+        return min(_lev(c, b) for c in candidates for b in cls.KENYAN_BRANDS)
 
     @classmethod
     def brand_domain_mismatch(cls, domain):
-        """1 if a brand name is present but the domain is NOT the known
-        official domain for that brand -- the strongest single
-        impersonation signal: 'mentions a bank, isn't the bank'."""
-        domain_clean = domain.lower().split(':')[0]
-        if domain_clean.startswith('www.'):
-            domain_clean = domain_clean[4:]
-        if not cls.brand_in_domain(domain_clean):
+        """1 if a brand name is present but the host is neither an official
+        domain nor a subdomain of one: 'mentions a bank, isn't the bank'."""
+        host = domain.lower().split(':')[0]
+        if not cls.brand_in_domain(host):
             return 0
-        return 0 if domain_clean in cls.OFFICIAL_DOMAINS else 1
+        return 0 if cls.is_official_host(host) else 1
 
     @classmethod
     def extract_features(cls, url):
         url_str = str(url).strip()
-
-        if not url_str.startswith(('http://', 'https://')):
-            parsed_url = urlparse('http://' + url_str)
-        else:
-            parsed_url = urlparse(url_str)
-
-        domain = parsed_url.netloc or parsed_url.path.split('/')[0]
-        path = parsed_url.path
+        host, path = cls._parse(url_str)
 
         url_length = len(url_str)
-        domain_length = len(domain)
+        domain_length = len(host)
         path_length = len(path)
 
         count_dots = url_str.count('.')
@@ -122,25 +177,22 @@ class FeatureExtractor:
         count_digits = sum(c.isdigit() for c in url_str)
 
         digit_ratio = round(count_digits / url_length, 4) if url_length > 0 else 0.0
-        domain_entropy = cls.calculate_entropy(domain)
+        domain_entropy = cls.calculate_entropy(host)
 
         ip_pattern = r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$'
-        host_no_port = domain.split(':')[0]
-        is_ip = 1 if re.match(ip_pattern, host_no_port) else 0
+        is_ip = 1 if re.match(ip_pattern, host) else 0
 
-        subdomain_count = len(domain.split('.')) - 2 if not is_ip else 0
-        if subdomain_count < 0:
-            subdomain_count = 0
+        subdomain_count = cls._subdomain_count(host, is_ip)
 
-        uses_https = 1 if url_str.startswith('https://') else 0
+        uses_https = 1 if url_str.lower().startswith('https://') else 0
 
         suspicious_keywords = ['login', 'verify', 'update', 'account', 'banking',
                                 'secure', 'vooma', 'pesa', 'unblock', 'portal']
         has_suspicious_keyword = 1 if any(kw in url_str.lower() for kw in suspicious_keywords) else 0
 
-        min_brand_distance = cls.brand_distance(host_no_port)
-        brand_present = cls.brand_in_domain(host_no_port)
-        brand_mismatch = cls.brand_domain_mismatch(host_no_port)
+        min_brand_distance = cls.brand_distance(host)
+        brand_present = cls.brand_in_domain(host)
+        brand_mismatch = cls.brand_domain_mismatch(host)
 
         return {
             'url_length': url_length,
